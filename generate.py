@@ -145,17 +145,53 @@ def api_get(path, params=None):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _rate_limit_wait(exc, attempt):
+    """Seconds to wait before retrying a rate-limited search call.
+
+    Honors Retry-After first, then X-RateLimit-Reset, else backs off
+    exponentially from 15 seconds. Capped at 120 seconds so a stuck
+    limit cannot hang the build.
+    """
+    headers = exc.headers or {}
+    retry_after = headers.get("Retry-After")
+    if retry_after:
+        try:
+            return min(max(float(retry_after), 1), 120)
+        except ValueError:
+            pass
+    reset = headers.get("X-RateLimit-Reset")
+    if reset:
+        try:
+            return min(max(float(reset) - time.time() + 1, 1), 120)
+        except ValueError:
+            pass
+    return min(15 * (2 ** attempt), 120)
+
+
 def search_get(path, params):
-    """GET against the search API, paced for its stricter rate limits."""
+    """GET against the search API, paced for its stricter rate limits.
+
+    A 403/429 rate-limit answer is retried up to three times, waiting
+    as the response headers direct; the search limit is a rolling
+    minute, so a short wait clears it. Other errors raise at once.
+    """
     time.sleep(2 if resolve_token() else 7)
-    try:
-        return api_get(path, params)
-    except urllib.error.HTTPError as exc:
-        if exc.code in (403, 429):
-            print("error: GitHub search rate limit hit. Wait a minute, or "
-                  "set THE_DAILY_COMMIT_TOKEN (or log in with gh) for "
-                  "higher limits.", file=sys.stderr)
-        raise
+    for attempt in range(4):
+        try:
+            return api_get(path, params)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (403, 429) or attempt == 3:
+                if exc.code in (403, 429):
+                    print("error: GitHub search rate limit hit. Wait a "
+                          "minute, or set THE_DAILY_COMMIT_TOKEN (or log "
+                          "in with gh) for higher limits.",
+                          file=sys.stderr)
+                raise
+            wait = _rate_limit_wait(exc, attempt)
+            print("search rate limit hit; retrying in %.0fs "
+                  "(attempt %d of 3)" % (wait, attempt + 1),
+                  file=sys.stderr)
+            time.sleep(wait)
 
 
 def search_paged(path, q):

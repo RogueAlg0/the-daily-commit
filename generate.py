@@ -367,7 +367,9 @@ def bb_get(path, params=None):
     email as the username when one is set, else a Bearer token), then
     the git credential helper over HTTP Basic, then anonymous, which
     only reads public repositories. A 401/403 raises a RuntimeError
-    naming the auth methods tried and how to fix it. All calls are
+    naming the auth methods tried and how to fix it. A 429 rate-limit
+    answer is retried up to three times, waiting as the response
+    headers direct; other errors raise at once. All calls are
     read-only GET requests.
     """
     url = BB_API + path
@@ -388,13 +390,20 @@ def bb_get(path, params=None):
             pair = base64.b64encode(
                 ("%s:%s" % (email, token)).encode("utf-8")).decode("ascii")
             req.add_header("Authorization", "Basic " + pair)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            _bb_auth_error(exc)
-        raise
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                _bb_auth_error(exc)
+            if exc.code != 429 or attempt == 3:
+                raise
+            wait = _rate_limit_wait(exc, attempt)
+            print("Bitbucket API rate limit hit; retrying in %.0fs "
+                  "(attempt %d of 3)" % (wait, attempt + 1),
+                  file=sys.stderr)
+            time.sleep(wait)
 
 
 def bb_paged(path, params, max_pages, ignore_404=False):
@@ -1555,7 +1564,9 @@ def gl_get(path, params=None):
     Private-Token header, HTTP Basic when an email (or git-credential
     username) is present, then anonymous, which only reads public
     projects. A 401/403 raises a RuntimeError naming the auth methods
-    tried and how to fix it. All calls are read-only GET requests.
+    tried and how to fix it. A 429 rate-limit answer is retried up to
+    three times, waiting as the response headers direct; other
+    errors raise at once. All calls are read-only GET requests.
     """
     url = _gl_api_base + path
     if params:
@@ -1575,13 +1586,20 @@ def gl_get(path, params=None):
             req.add_header("Authorization", "Basic " + pair)
         else:
             req.add_header("Private-Token", token)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            _gl_auth_error(exc)
-        raise
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                _gl_auth_error(exc)
+            if exc.code != 429 or attempt == 3:
+                raise
+            wait = _rate_limit_wait(exc, attempt)
+            print("GitLab API rate limit hit; retrying in %.0fs "
+                  "(attempt %d of 3)" % (wait, attempt + 1),
+                  file=sys.stderr)
+            time.sleep(wait)
 
 
 def gl_paged(path, params, max_pages, ignore_404=False):

@@ -126,7 +126,7 @@ def resolve_token():
     return _cached_token
 
 
-def api_get(path, params=None):
+def _api_get_once(path, params=None):
     """Perform one authenticated-or-anonymous GET against the GitHub API."""
     url = API + path
     if params:
@@ -146,7 +146,7 @@ def api_get(path, params=None):
 
 
 def _rate_limit_wait(exc, attempt):
-    """Seconds to wait before retrying a rate-limited search call.
+    """Seconds to wait before retrying a rate-limited API call.
 
     Honors Retry-After first, then X-RateLimit-Reset, else backs off
     exponentially from 15 seconds. Capped at 120 seconds so a stuck
@@ -168,6 +168,33 @@ def _rate_limit_wait(exc, attempt):
     return min(15 * (2 ** attempt), 120)
 
 
+def api_get(path, params=None):
+    """GET against the GitHub API, retrying rate-limit answers.
+
+    A 403/429 rate-limit answer is retried up to three times, waiting
+    as the response headers direct. Other errors raise at once, and a
+    limit that survives all three retries raises as before, so callers
+    that handle HTTPError see the same failures they always have.
+    """
+    for attempt in range(4):
+        try:
+            return _api_get_once(path, params)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (403, 429):
+                raise
+            if attempt == 3:
+                print("error: GitHub API rate limit hit. Wait for the "
+                      "limit to reset, or set THE_DAILY_COMMIT_TOKEN "
+                      "(or log in with gh) for higher limits.",
+                      file=sys.stderr)
+                raise
+            wait = _rate_limit_wait(exc, attempt)
+            print("GitHub API rate limit hit; retrying in %.0fs "
+                  "(attempt %d of 3)" % (wait, attempt + 1),
+                  file=sys.stderr)
+            time.sleep(wait)
+
+
 def search_get(path, params):
     """GET against the search API, paced for its stricter rate limits.
 
@@ -178,7 +205,7 @@ def search_get(path, params):
     time.sleep(2 if resolve_token() else 7)
     for attempt in range(4):
         try:
-            return api_get(path, params)
+            return _api_get_once(path, params)
         except urllib.error.HTTPError as exc:
             if exc.code not in (403, 429) or attempt == 3:
                 if exc.code in (403, 429):
